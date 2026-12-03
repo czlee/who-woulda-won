@@ -230,7 +230,13 @@ LedgerKey = tuple[str, str | None]
 
 
 def ledger_key(url: str, parser_division: str | None) -> LedgerKey:
-    return (url, parser_division or None)
+    """Identity of a scoresheet for ledger and gallery matching. The parser
+    division is normalized, because the shortened eepro division name isn't
+    stable (e.g. "Jack & Jill Sophisticated" one time, "Sophisticated" the
+    next) and hand-written gallery entries vary in the same way."""
+    if not parser_division:
+        return (url, None)
+    return (url, normalize_division_name(parser_division).lower())
 
 
 def final_key(final: DiscoveredFinal) -> LedgerKey:

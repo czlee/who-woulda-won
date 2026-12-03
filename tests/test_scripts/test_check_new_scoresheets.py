@@ -166,13 +166,24 @@ class TestLedger:
     def test_empty_parser_division_normalized(self):
         assert cns.ledger_key("u", "") == cns.ledger_key("u", None)
 
+    @pytest.mark.parametrize("a, b", [
+        ("Jack & Jill Sophisticated", "Sophisticated"),
+        ("Strictly Swing Advanced", "Advanced Strictly"),
+        ("All Stars", "All-Star"),
+    ])
+    def test_parser_division_variants_match(self, a, b):
+        assert cns.ledger_key("u", a) == cns.ledger_key("u", b)
+
+    def test_different_divisions_dont_match(self):
+        assert cns.ledger_key("u", "Novice") != cns.ledger_key("u", "Novice Strictly")
+
     def test_filter_unreviewed(self):
         a = _final(url="https://example.com/a.html")
         b = _final(url="https://example.com/b.html", parser_division="Novice")
         c = _final(url="https://example.com/b.html", parser_division="Advanced")
         d = _final(url="https://example.com/d.html")
-        ledger = {("https://example.com/a.html", None): {}}
-        gallery_keys = {("https://example.com/b.html", "Novice")}
+        ledger = {cns.ledger_key("https://example.com/a.html", None): {}}
+        gallery_keys = {cns.ledger_key("https://example.com/b.html", "Novice")}
         assert cns.filter_unreviewed([a, b, c, d], ledger, gallery_keys) == [c, d]
 
 
@@ -268,9 +279,9 @@ class TestBootstrapLedger:
                                                gallery_path=gallery, ledger_path=ledger)
         assert (added, rejected) == (2, 1)
         loaded = cns.load_ledger(ledger)
-        assert loaded[("https://example.com/seen.html", None)]["decision"] == "rejected"
-        assert loaded[("https://example.com/old2.html", "Advanced")]["decision"] == "added"
-        assert ("https://example.com/new.html", None) not in loaded
+        assert loaded[cns.ledger_key("https://example.com/seen.html", None)]["decision"] == "rejected"
+        assert loaded[cns.ledger_key("https://example.com/old2.html", "Advanced")]["decision"] == "added"
+        assert cns.ledger_key("https://example.com/new.html", None) not in loaded
 
     def test_bootstrap_is_idempotent(self, gallery, ledger):
         finals = [_final(url="https://example.com/seen.html")]
