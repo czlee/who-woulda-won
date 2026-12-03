@@ -1,0 +1,47 @@
+name: Seed KV after deploy
+
+# After a successful Vercel production deploy that added gallery entries,
+# submit the new entries to the live /api/analyze endpoint so their OG preview
+# data is in the KV store before anyone views the gallery.
+
+on: deployment_status
+
+jobs:
+  seed:
+    if: >-
+      github.event.deployment_status.state == 'success' &&
+      github.event.deployment.environment == 'Production'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.deployment.sha }}
+          fetch-depth: 2
+
+      - name: Find the earliest newly added gallery date
+        id: since
+        run: |
+          # Compare the sets of entry lines, not the diff, so entries that were
+          # only reordered by the sort don't count as new.
+          entries() { git show "$1:public/gallery-data.js" | grep -E "^\s*\{ date: '" | sort; }
+          since=$(comm -13 <(entries HEAD~1) <(entries HEAD) \
+            | grep -oE "date: '[0-9]{4}-[0-9]{2}-[0-9]{2}'" \
+            | grep -oE "[0-9]{4}-[0-9]{2}-[0-9]{2}" | sort | head -1 || true)
+          if [ -z "$since" ]; then
+            echo "No gallery entries added in this deploy; nothing to seed."
+          else
+            echo "Seeding gallery entries dated $since or later."
+          fi
+          echo "date=$since" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        if: steps.since.outputs.date != ''
+        with:
+          python-version: "3.11"
+
+      - name: Seed KV
+        if: steps.since.outputs.date != ''
+        run: |
+          pip install poetry
+          poetry install
+          poetry run python scripts/seed_kv.py --since "${{ steps.since.outputs.date }}"

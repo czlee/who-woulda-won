@@ -2,6 +2,7 @@
 """Discover recent competition finals and analyze them with Who Woulda Won."""
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -12,7 +13,9 @@ from urllib.parse import quote
 import httpx
 from bs4 import BeautifulSoup
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+REPO_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
 
 from core.analyze import AnalysisError, AnalysisResult, analyze_scoresheet
 from core.parsers import danceconvention, eepro, scoring_dance  # noqa: F401 — trigger registration
@@ -20,6 +23,26 @@ from core.voting import borda, relative_placement, schulze, sequential_irv  # no
 from core.parsers.eepro import EeproParser
 from core.parsers.base import shorten_division_name
 from core.summarize import summarize
+from sort_gallery_data import sort_gallery_file
+
+GALLERY_PATH = REPO_ROOT / "public" / "gallery-data.js"
+
+# Record of every scoresheet that has been reviewed (added or rejected), one
+# JSON object per line. Discovery skips anything already in here.
+LEDGER_PATH = REPO_ROOT / "data" / "gallery-reviewed.jsonl"
+
+# How far back discovery looks by default. Generous enough to catch results
+# that are uploaded late; the ledger stops anything being shown twice.
+DEFAULT_LOOKBACK_DAYS = 28
+
+# Never reach further back than this by default, even if the gallery is stale.
+MAX_DEFAULT_LOOKBACK_DAYS = 120
+
+# A sheet is flagged for lower-rank movement when at least
+# MOVEMENT_MIN_COMPETITORS competitors each move at least MOVEMENT_MIN_PLACES
+# places between some pair of voting systems.
+MOVEMENT_MIN_PLACES = 5
+MOVEMENT_MIN_COMPETITORS = 2
 
 LEVEL_ORDER = ["drama", "shakeup", "close_call", "consistent"]
 
@@ -199,23 +222,186 @@ class AnalyzedFinal:
     analysis: AnalysisResult
 
 
+# ---------------------------------------------------------------------------
+# Ledger (reviewed scoresheets) and gallery helpers
+# ---------------------------------------------------------------------------
+
+LedgerKey = tuple[str, str | None]
+
+
+def ledger_key(url: str, parser_division: str | None) -> LedgerKey:
+    """Identity of a scoresheet for ledger and gallery matching. The parser
+    division is normalized, because the shortened eepro division name isn't
+    stable (e.g. "Jack & Jill Sophisticated" one time, "Sophisticated" the
+    next) and hand-written gallery entries vary in the same way."""
+    if not parser_division:
+        return (url, None)
+    return (url, normalize_division_name(parser_division).lower())
+
+
+def final_key(final: DiscoveredFinal) -> LedgerKey:
+    return ledger_key(final.url, final.parser_division)
+
+
+def load_ledger(path: Path = LEDGER_PATH) -> dict[LedgerKey, dict]:
+    """Load the ledger, keyed by (url, parser_division). Later lines win."""
+    ledger: dict[LedgerKey, dict] = {}
+    if not path.exists():
+        return ledger
+    for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{path}:{lineno}: invalid JSON: {e}") from e
+        ledger[ledger_key(record["url"], record.get("parser_division"))] = record
+    return ledger
+
+
+def append_ledger(records: list[dict], path: Path = LEDGER_PATH) -> None:
+    if not records:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        for record in records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def ledger_record(
+    *, url: str, parser_division: str | None, event: str, division: str,
+    level: str | None, decision: str, reason: str, reviewed_on: date | None = None,
+) -> dict:
+    if decision not in ("added", "rejected"):
+        raise ValueError(f"decision must be 'added' or 'rejected', not {decision!r}")
+    return {
+        "url": url,
+        "parser_division": parser_division or None,
+        "event": event,
+        "division": division,
+        "level": level,
+        "decision": decision,
+        "reason": reason,
+        "reviewed_on": (reviewed_on or date.today()).isoformat(),
+    }
+
+
+def load_gallery_entries(gallery_path: Path = GALLERY_PATH) -> list[dict]:
+    """Parse the entries of gallery-data.js into dicts with keys date, url,
+    event, division and parser_division (None if absent)."""
+    entries = []
+    for item in re.findall(r"\{[^}]+\}", gallery_path.read_text()):
+        fields = dict(re.findall(r"(\w+):\s*'((?:[^'\\]|\\.)*)'", item))
+        if "url" not in fields:
+            continue
+        entries.append({
+            "date": fields.get("date"),
+            "url": fields["url"],
+            "event": fields.get("event", "").replace("\\'", "'"),
+            "division": fields.get("division", "").replace("\\'", "'"),
+            "parser_division": fields.get("parserDivision"),
+        })
+    return entries
+
+
+def filter_unreviewed(
+    finals: list[DiscoveredFinal],
+    ledger: dict[LedgerKey, dict],
+    gallery_keys: set[LedgerKey],
+) -> list[DiscoveredFinal]:
+    """Drop finals already in the ledger or already in the gallery."""
+    return [f for f in finals if final_key(f) not in ledger and final_key(f) not in gallery_keys]
+
+
+def _js_str(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def gallery_line(
+    *, gallery_date: str, url: str, event: str, division: str,
+    parser_division: str | None = None,
+) -> str:
+    parts = [
+        f"date: '{_js_str(gallery_date)}'",
+        f"url: '{_js_str(url)}'",
+        f"event: '{_js_str(event)}'",
+        f"division: '{_js_str(division)}'",
+    ]
+    if parser_division:
+        parts.append(f"parserDivision: '{_js_str(parser_division)}'")
+    return "    { " + ", ".join(parts) + " },"
+
+
+def insert_gallery_lines(lines: list[str], gallery_path: Path = GALLERY_PATH) -> None:
+    """Insert entry lines at the top of GALLERY_ITEMS, then sort the file."""
+    if not lines:
+        return
+    content = gallery_path.read_text()
+    insert_marker = "const GALLERY_ITEMS = [\n"
+    idx = content.find(insert_marker)
+    if idx == -1:
+        raise ValueError(f"Could not find insertion point in {gallery_path}")
+    insert_pos = idx + len(insert_marker)
+    insertion = "\n".join(lines) + "\n"
+    gallery_path.write_text(content[:insert_pos] + insertion + content[insert_pos:])
+    sort_gallery_file(gallery_path)
+
+
+# ---------------------------------------------------------------------------
+# Lower-rank movement
+# ---------------------------------------------------------------------------
+
+def max_rank_movements(analysis: AnalysisResult) -> dict[str, int]:
+    """For each competitor, the largest difference in place between any two
+    voting systems."""
+    movements = {}
+    for competitor in analysis.scoresheet.competitors:
+        places = [p for r in analysis.results if (p := r.get_place(competitor)) is not None]
+        movements[competitor] = max(places) - min(places) if places else 0
+    return movements
+
+
+def movement_summary(analysis: AnalysisResult) -> dict:
+    movements = max_rank_movements(analysis)
+    big_movers = {c: m for c, m in movements.items() if m >= MOVEMENT_MIN_PLACES}
+    return {
+        "max_movement": max(movements.values(), default=0),
+        "big_movers": dict(sorted(big_movers.items(), key=lambda kv: -kv[1])),
+        "flagged": len(big_movers) >= MOVEMENT_MIN_COMPETITORS,
+    }
+
+
 def _overlaps(ev_start: date, ev_end: date, w_start: date, w_end: date) -> bool:
     return ev_start <= w_end and ev_end >= w_start
 
 
-def get_default_start_date() -> date:
-    gallery_path = Path(__file__).parent.parent / "public" / "gallery-data.js"
+def get_gallery_start_date(gallery_path: Path = GALLERY_PATH) -> date | None:
+    """Return the day after the weekend of the newest gallery entry, or None
+    if the gallery has no dated entries."""
     try:
         dates = re.findall(r"date:\s*'(\d{4}-\d{2}-\d{2})'", gallery_path.read_text())
         if dates:
             max_date = date.fromisoformat(max(dates))
             # Gallery dates are the Saturday of the event weekend, so advance
             # to Monday to skip the rest of that weekend.
-            days_forward = 3 if max_date.weekday() == 5 else 1
+            days_forward = 2 if max_date.weekday() == 5 else 1
             return max_date + timedelta(days=days_forward)
     except Exception:
         pass
-    return date.today() - timedelta(days=7)
+    return None
+
+
+def get_default_start_date(today: date | None = None) -> date:
+    """Start of the default discovery window: DEFAULT_LOOKBACK_DAYS ago, or
+    earlier if the gallery hasn't been updated since then (so a backlog is
+    still covered), but never more than MAX_DEFAULT_LOOKBACK_DAYS ago."""
+    today = today or date.today()
+    start = today - timedelta(days=DEFAULT_LOOKBACK_DAYS)
+    gallery_start = get_gallery_start_date()
+    if gallery_start is not None and gallery_start < start:
+        start = gallery_start
+    return max(start, today - timedelta(days=MAX_DEFAULT_LOOKBACK_DAYS))
 
 
 # ---------------------------------------------------------------------------
@@ -572,8 +758,12 @@ def discover_danceconvention(
 # ---------------------------------------------------------------------------
 
 def analyze_finals(
-    finals: list[DiscoveredFinal], client: httpx.Client
+    finals: list[DiscoveredFinal], client: httpx.Client,
+    failures: list[dict] | None = None,
 ) -> list[AnalyzedFinal]:
+    """Analyze each final. Finals that can't be analyzed are skipped, and
+    recorded in `failures` (if given) as dicts with the final's details and
+    the error."""
     analyzed = []
     for i, final in enumerate(finals, 1):
         div = final.division or "(single division)"
@@ -591,10 +781,17 @@ def analyze_finals(
                 analysis=result,
             ))
             print(f"→ {colorize(s['label'], s['level'])}")
-        except AnalysisError as e:
-            print(f"→ skip ({e})")
         except Exception as e:
-            print(f"→ error: {e}")
+            kind = "skip" if isinstance(e, AnalysisError) else "error"
+            print(f"→ {kind} ({e})" if kind == "skip" else f"→ error: {e}")
+            if failures is not None:
+                failures.append({
+                    "event_name": final.event_name,
+                    "division": final.division,
+                    "url": final.url,
+                    "parser_division": final.parser_division,
+                    "error": f"{type(e).__name__}: {e}",
+                })
     return analyzed
 
 
@@ -665,6 +862,13 @@ SYSTEM_ABBREVS = {
 
 
 def print_comparison_table(analysis: AnalysisResult) -> None:
+    print(comparison_table(analysis, color=sys.stdout.isatty()))
+
+
+def comparison_table(analysis: AnalysisResult, color: bool = False) -> str:
+    """Render a table of each competitor's place under each system, RP first.
+    With color, firsts are highlighted and places better/worse than RP are
+    green/red."""
     # Put RP first, matching the app's default column order
     rp_idx_orig = next((i for i, r in enumerate(analysis.results) if r.system_name == "Relative Placement"), None)
     if rp_idx_orig is not None:
@@ -700,12 +904,12 @@ def print_comparison_table(analysis: AnalysisResult) -> None:
             p = r.get_place(competitor)
             padded = f"{p:>{w}}" if p is not None else f"{'?':>{w}}"
             if p == 1:
-                padded = bg_dark_green(padded)
+                padded = bg_dark_green(padded) if color else padded
             elif i != rp_idx and p is not None and rp_place is not None:
                 if p < rp_place:
-                    padded = green(padded)
+                    padded = green(padded) if color else padded
                 elif p > rp_place:
-                    padded = red(padded)
+                    padded = red(padded) if color else padded
             cells.append(f" {padded} ")
         return "  │" + "│".join(cells) + "│"
 
@@ -713,23 +917,47 @@ def print_comparison_table(analysis: AnalysisResult) -> None:
         cells = [f" {'Name':<{name_w}} "] + [f" {a:>{w}} " for a, w in zip(abbrevs, col_ws)]
         return "  │" + "│".join(cells) + "│"
 
-    print(hline("┌", "┬", "┐"))
-    print(header_row())
-    print(hline("├", "┼", "┤"))
-    for first_name, competitor in zip(first_names, competitors):
-        print(data_row(first_name, competitor))
-    print(hline("└", "┴", "┘"))
-    print()
+    rows = [hline("┌", "┬", "┐"), header_row(), hline("├", "┼", "┤")]
+    rows += [data_row(first_name, competitor) for first_name, competitor in zip(first_names, competitors)]
+    rows.append(hline("└", "┴", "┘"))
+    return "\n".join(rows) + "\n"
 
 
-def prompt_and_output_gallery(analyzed: list[AnalyzedFinal]) -> None:
-    candidates = [a for a in analyzed if a.level in ("close_call", "shakeup", "drama")]
+def is_candidate(a: AnalyzedFinal) -> bool:
+    """Whether a result is worth considering for the gallery: any disagreement
+    about the winner, or big movement further down the rankings."""
+    return (a.level in ("close_call", "shakeup", "drama")
+            or movement_summary(a.analysis)["flagged"])
+
+
+def whowouldawon_url(final: DiscoveredFinal) -> str:
+    url = f"https://www.whowouldawon.dance/?url={quote(final.url, safe='')}"
+    if final.parser_division:
+        url += f"&division={quote(final.parser_division, safe='')}"
+    return url
+
+
+def _movement_note(a: AnalyzedFinal) -> str | None:
+    m = movement_summary(a.analysis)
+    if not m["flagged"]:
+        return None
+    movers = ", ".join(f"{name} ({places})" for name, places in m["big_movers"].items())
+    return f"Big movement lower down: {movers}"
+
+
+def prompt_and_output_gallery(
+    analyzed: list[AnalyzedFinal], ledger_path: Path | None = LEDGER_PATH,
+) -> None:
+    """Interactively review candidates, then write confirmed ones to the
+    gallery. Decisions are recorded in the ledger unless ledger_path is None."""
+    candidates = [a for a in analyzed if is_candidate(a)]
     if not candidates:
-        print("\nNo Close Call, Shakeup, or Drama results to review.")
+        print("\nNo Close Call, Shakeup, Drama or big-movement results to review.")
         return
 
-    confirmed = []
-    heading(bold("GALLERY REVIEW — Close Call, Shakeup & Drama"))
+    confirmed: list[AnalyzedFinal] = []
+    rejected: list[AnalyzedFinal] = []
+    heading(bold("GALLERY REVIEW — Close Call, Shakeup, Drama & big movement"))
 
     quit_review = False
     for group in group_by_event(candidates):
@@ -744,12 +972,12 @@ def prompt_and_output_gallery(analyzed: list[AnalyzedFinal]) -> None:
 
         for a in group:
             div = a.final.division or "(single division)"
-            ww_url = f"https://www.whowouldawon.dance/?url={quote(a.final.url, safe='')}"
-            if a.final.parser_division:
-                ww_url += f"&division={quote(a.final.parser_division, safe='')}"
             print(f"\n  {bold(colorize(f'{a.label}  —  {a.final.event_name} — {div}', a.level))}")
             print(f"  {a.sentence}")
-            print(f"  {ww_url}")
+            note = _movement_note(a)
+            if note:
+                print(f"  {note}")
+            print(f"  {whowouldawon_url(a.final)}")
             print()
             print_comparison_table(a.analysis)
             try:
@@ -763,54 +991,200 @@ def prompt_and_output_gallery(analyzed: list[AnalyzedFinal]) -> None:
                 break
             if ans == "y":
                 confirmed.append(a)
+            elif ans == "n":
+                rejected.append(a)
         if quit_review:
             break
 
-    if not confirmed:
-        print("\nNothing confirmed.")
-        return
-
-    # Build the JS lines to insert
-    new_lines = []
-    for a in confirmed:
-        f = a.final
-        gdate = _gallery_date(f.event_date, f.event_end_date).isoformat()
-        parts = [
-            f"date: '{gdate}'",
-            f"url: '{f.url}'",
-            f"event: '{f.event_name}'",
-            f"division: '{f.division}'",
+    added: list[AnalyzedFinal] = []
+    if confirmed:
+        new_lines = [
+            gallery_line(
+                gallery_date=_gallery_date(a.final.event_date, a.final.event_end_date).isoformat(),
+                url=a.final.url,
+                event=a.final.event_name,
+                division=a.final.division,
+                parser_division=a.final.parser_division,
+            )
+            for a in confirmed
         ]
-        if f.parser_division:
-            parts.append(f"parserDivision: '{f.parser_division}'")
-        new_lines.append("    { " + ", ".join(parts) + " },")
+        heading(bold("INSERTING INTO gallery-data.js"))
+        print()
+        for line in new_lines:
+            print(line)
+        print()
+        try:
+            ans = input("  Write these entries to gallery-data.js? (y/n): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            ans = "n"
+        if ans == "y":
+            try:
+                insert_gallery_lines(new_lines)
+            except ValueError as e:
+                print(f"ERROR: {e}")
+            else:
+                added = confirmed
+                print(f"  Done — inserted and sorted {len(new_lines)} entr{'y' if len(new_lines) == 1 else 'ies'}.")
+        else:
+            print("Skipped.")
+    else:
+        print("\nNothing confirmed.")
 
-    heading(bold("INSERTING INTO gallery-data.js"))
-    print()
-    for line in new_lines:
-        print(line)
+    if ledger_path is not None:
+        records = [
+            ledger_record(url=a.final.url, parser_division=a.final.parser_division,
+                          event=a.final.event_name, division=a.final.division,
+                          level=a.level, decision=decision, reason="")
+            for decision, group in (("added", added), ("rejected", rejected))
+            for a in group
+        ]
+        append_ledger(records, ledger_path)
+        if records:
+            print(f"  Recorded {len(records)} decision(s) in {ledger_path.relative_to(REPO_ROOT)}.")
 
-    print()
-    try:
-        ans = input("  Write these entries to gallery-data.js? (y/n): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("\nAborted.")
-        return
-    if ans != "y":
-        print("Skipped.")
-        return
 
-    gallery_path = Path(__file__).parent.parent / "public" / "gallery-data.js"
-    content = gallery_path.read_text()
-    insert_marker = "const GALLERY_ITEMS = [\n"
-    idx = content.find(insert_marker)
-    if idx == -1:
-        print("ERROR: Could not find insertion point in gallery-data.js")
-        return
-    insert_pos = idx + len(insert_marker)
-    insertion = "\n".join(new_lines) + "\n"
-    gallery_path.write_text(content[:insert_pos] + insertion + content[insert_pos:])
-    print(f"  Done — inserted {len(new_lines)} line(s) at the top of GALLERY_ITEMS.")
+# ---------------------------------------------------------------------------
+# Non-interactive modes: --json, --apply, --bootstrap-ledger
+# ---------------------------------------------------------------------------
+
+def candidate_dict(a: AnalyzedFinal, cid: str) -> dict:
+    f, an = a.final, a.analysis
+    return {
+        "id": cid,
+        "site": f.site,
+        "event_name": f.event_name,
+        "event_start": f.event_date.isoformat(),
+        "event_end": f.event_end_date.isoformat(),
+        "gallery_date": _gallery_date(f.event_date, f.event_end_date).isoformat(),
+        "division": f.division,
+        "parser_division": f.parser_division,
+        "url": f.url,
+        "ww_url": whowouldawon_url(f),
+        "competition_name": a.competition_name,
+        "level": a.level,
+        "label": a.label,
+        "sentence": a.sentence,
+        "num_judges": an.scoresheet.num_judges,
+        "num_competitors": an.scoresheet.num_competitors,
+        "winners_by_system": {
+            r.system_name: sorted(p.name for p in r.final_ranking if p.rank == 1)
+            for r in an.results
+        },
+        "rp_is_odd_one_out": a.level == "shakeup",
+        "is_strictly": "strictly" in f.division.lower(),
+        "division_rank": division_level_rank(f.division),
+        "rank_movement": movement_summary(an),
+        "comparison_table": comparison_table(an),
+    }
+
+
+def build_candidates_report(
+    analyzed: list[AnalyzedFinal], failures: list[dict], *,
+    w_start: date, w_end: date, num_discovered: int, num_already_reviewed: int,
+) -> dict:
+    candidates = [a for a in analyzed if is_candidate(a)]
+    ordered = [a for group in group_by_event(candidates) for a in group]
+    return {
+        "generated_on": date.today().isoformat(),
+        "window": {"start": w_start.isoformat(), "end": w_end.isoformat()},
+        "counts": {
+            "discovered": num_discovered,
+            "already_reviewed": num_already_reviewed,
+            "analyzed": len(analyzed),
+            "failed": len(failures),
+            "candidates": len(ordered),
+        },
+        "candidates": [candidate_dict(a, f"c{i}") for i, a in enumerate(ordered, 1)],
+        "failures": failures,
+    }
+
+
+REQUIRED_DECISION_FIELDS = ("url", "event", "division", "decision", "reason")
+
+
+def apply_decisions(
+    decisions: list[dict], *,
+    gallery_path: Path = GALLERY_PATH, ledger_path: Path = LEDGER_PATH,
+    reviewed_on: date | None = None,
+) -> tuple[int, int]:
+    """Apply review decisions: add the 'added' ones to the gallery (sorted)
+    and record every decision in the ledger. Validates everything before
+    writing anything. Returns (num_added, num_rejected)."""
+    gallery_keys = {ledger_key(e["url"], e["parser_division"]) for e in load_gallery_entries(gallery_path)}
+    seen: set[LedgerKey] = set()
+    errors = []
+    for i, d in enumerate(decisions):
+        label = f"decision {i} ({d.get('event', '?')} — {d.get('division', '?')})"
+        missing = [k for k in REQUIRED_DECISION_FIELDS if k not in d]
+        if missing:
+            errors.append(f"{label}: missing {', '.join(missing)}")
+            continue
+        if d["decision"] not in ("added", "rejected"):
+            errors.append(f"{label}: decision must be 'added' or 'rejected'")
+        key = ledger_key(d["url"], d.get("parser_division"))
+        if key in seen:
+            errors.append(f"{label}: duplicate of an earlier decision")
+        seen.add(key)
+        if d["decision"] == "added":
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.get("gallery_date") or ""):
+                errors.append(f"{label}: 'added' needs gallery_date (YYYY-MM-DD)")
+            if key in gallery_keys:
+                errors.append(f"{label}: already in the gallery")
+    if errors:
+        raise ValueError("Invalid decisions:\n  " + "\n  ".join(errors))
+
+    added = [d for d in decisions if d["decision"] == "added"]
+    insert_gallery_lines([
+        gallery_line(gallery_date=d["gallery_date"], url=d["url"], event=d["event"],
+                     division=d["division"], parser_division=d.get("parser_division"))
+        for d in added
+    ], gallery_path)
+    append_ledger([
+        ledger_record(url=d["url"], parser_division=d.get("parser_division"),
+                      event=d["event"], division=d["division"], level=d.get("level"),
+                      decision=d["decision"], reason=d["reason"], reviewed_on=reviewed_on)
+        for d in decisions
+    ], ledger_path)
+    return len(added), len(decisions) - len(added)
+
+
+def bootstrap_ledger(
+    finals: list[DiscoveredFinal], cutoff: date, *,
+    gallery_path: Path = GALLERY_PATH, ledger_path: Path = LEDGER_PATH,
+) -> tuple[int, int]:
+    """Seed the ledger: every gallery entry as 'added', and every discovered
+    final that ended before `cutoff` (i.e. was in a window you've already
+    reviewed by hand) and isn't in the gallery as 'rejected'. Entries already
+    in the ledger are left alone. Returns (num_added, num_rejected)."""
+    ledger = load_ledger(ledger_path)
+    gallery = load_gallery_entries(gallery_path)
+    gallery_keys = {ledger_key(e["url"], e["parser_division"]) for e in gallery}
+
+    records = []
+    for e in gallery:
+        key = ledger_key(e["url"], e["parser_division"])
+        if key in ledger:
+            continue
+        ledger[key] = {}
+        records.append(ledger_record(
+            url=e["url"], parser_division=e["parser_division"], event=e["event"],
+            division=e["division"], level=None, decision="added",
+            reason="pre-ledger: already in gallery"))
+    num_added = len(records)
+
+    for f in finals:
+        key = final_key(f)
+        if f.event_end_date >= cutoff or key in ledger or key in gallery_keys:
+            continue
+        ledger[key] = {}
+        records.append(ledger_record(
+            url=f.url, parser_division=f.parser_division, event=f.event_name,
+            division=f.division, level=None, decision="rejected",
+            reason="pre-ledger: reviewed by hand, not added"))
+
+    append_ledger(records, ledger_path)
+    return num_added, len(records) - num_added
 
 
 # ---------------------------------------------------------------------------
@@ -825,7 +1199,8 @@ def main() -> None:
         "--start",
         type=date.fromisoformat,
         default=None,
-        help="Start date YYYY-MM-DD (default: most recent date in gallery-data.js)",
+        help=f"Start date YYYY-MM-DD (default: {DEFAULT_LOOKBACK_DAYS} days ago, or "
+             "earlier if the gallery is older than that)",
     )
     ap.add_argument(
         "--end",
@@ -840,7 +1215,36 @@ def main() -> None:
         dest="sites",
         help="Only check this site (repeatable; default: all)",
     )
+    ap.add_argument(
+        "--json", metavar="PATH", type=Path,
+        help="Don't prompt; write candidates to PATH as JSON",
+    )
+    ap.add_argument(
+        "--apply", metavar="PATH", type=Path,
+        help="Apply a JSON list of decisions to the gallery and ledger, then exit "
+             "(no discovery)",
+    )
+    ap.add_argument(
+        "--bootstrap-ledger", action="store_true",
+        help="Seed the ledger from the gallery and from finals before the newest "
+             "gallery weekend, then exit",
+    )
+    ap.add_argument(
+        "--no-ledger", action="store_true",
+        help="Don't skip or record reviewed scoresheets (e.g. for backtesting)",
+    )
     args = ap.parse_args()
+
+    if args.apply:
+        decisions = json.loads(args.apply.read_text())
+        try:
+            num_added, num_rejected = apply_decisions(decisions)
+        except ValueError as e:
+            sys.exit(f"ERROR: {e}")
+        print(f"Added {num_added} gallery entr{'y' if num_added == 1 else 'ies'}; "
+              f"recorded {num_added + num_rejected} decision(s) in "
+              f"{LEDGER_PATH.relative_to(REPO_ROOT)}.")
+        return
 
     w_start = args.start or get_default_start_date()
     w_end = args.end
@@ -861,15 +1265,45 @@ def main() -> None:
             print("danceconvention.net:")
             all_finals.extend(discover_danceconvention(client, w_start, w_end))
 
-        if not all_finals:
-            print("\nNo finals discovered. Try --start / --end to adjust the window.")
+        if args.bootstrap_ledger:
+            cutoff = get_gallery_start_date()
+            if cutoff is None:
+                sys.exit("ERROR: gallery has no dated entries to bootstrap from")
+            num_added, num_rejected = bootstrap_ledger(all_finals, cutoff)
+            print(f"\nBootstrapped ledger: {num_added} added (from gallery), "
+                  f"{num_rejected} rejected (finals ending before {cutoff}).")
             return
 
-        print(f"\nDiscovered {len(all_finals)} finals. Analyzing...\n")
-        analyzed = analyze_finals(all_finals, client)
+        num_discovered = len(all_finals)
+        num_already_reviewed = 0
+        if not args.no_ledger:
+            gallery_keys = {ledger_key(e["url"], e["parser_division"]) for e in load_gallery_entries()}
+            all_finals = filter_unreviewed(all_finals, load_ledger(), gallery_keys)
+            num_already_reviewed = num_discovered - len(all_finals)
+            if num_already_reviewed:
+                print(f"\nSkipping {num_already_reviewed} already-reviewed finals.")
 
+        failures: list[dict] = []
+        if all_finals:
+            print(f"\nDiscovered {len(all_finals)} finals to check. Analyzing...\n")
+            analyzed = analyze_finals(all_finals, client, failures)
+        else:
+            print("\nNo new finals discovered. Try --start / --end to adjust the window.")
+            analyzed = []
+
+    if args.json:
+        report = build_candidates_report(
+            analyzed, failures, w_start=w_start, w_end=w_end,
+            num_discovered=num_discovered, num_already_reviewed=num_already_reviewed,
+        )
+        args.json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        print(f"\nWrote {report['counts']['candidates']} candidate(s) to {args.json}.")
+        return
+
+    if not analyzed:
+        return
     print_report(analyzed)
-    prompt_and_output_gallery(analyzed)
+    prompt_and_output_gallery(analyzed, ledger_path=None if args.no_ledger else LEDGER_PATH)
 
 
 if __name__ == "__main__":

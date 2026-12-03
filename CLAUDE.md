@@ -52,7 +52,10 @@ public/             # Frontend (vanilla HTML/CSS/JS, served statically)
   about.html        # About page
   gallery-data.js   # Data file for gallery entries
 
-tests/              # Mirrors source structure (test_voting/, test_parsers/)
+scripts/check_new_scoresheets.py  # Discovers recent finals; interactive, --json, --apply modes
+data/gallery-reviewed.jsonl       # Ledger of every scoresheet reviewed for the gallery (added/rejected + reason)
+
+tests/              # Mirrors source structure (test_voting/, test_parsers/, test_scripts/)
   conftest.py       # Shared fixtures (make_scoresheet, ranking_names)
 ```
 
@@ -93,6 +96,10 @@ Then add a fixture in `tests/test_parsers/conftest.py` loading the new file.
 ## Mobile Responsiveness
 
 Mobile layout is handled with a single `@media (max-width: 600px)` breakpoint at the bottom of `styles.css`. It reduces padding, font sizes, and adjusts minor layout details (e.g., floated elements become block-level). The main results table uses `width: 100%` with `table-layout: fixed`, so it compresses columns to fit the screen. Detail tables (RP, Borda, Schulze working tables) use `white-space: nowrap` without a fixed width, so they scroll horizontally via `overflow-x: auto` wrappers on narrow screens.
+
+## Gallery curation
+
+The `/gallery-update` skill (`.claude/skills/gallery-update/SKILL.md`) runs weekly as a cloud scheduled task: it proposes gallery picks, asks the user about judgement calls, then applies decisions with `check_new_scoresheets.py --apply` and pushes a `claude/gallery-*` branch. The `gallery-automerge` workflow merges such branches into main only if they touch nothing but `public/gallery-data.js` and `data/gallery-reviewed.jsonl`; `seed-kv` seeds the KV store after the production deploy.
 
 ## Deployment
 

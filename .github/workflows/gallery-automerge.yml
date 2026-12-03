@@ -1,0 +1,79 @@
+name: Gallery auto-merge
+
+# Merges gallery update branches (pushed by the weekly /gallery-update skill)
+# into main, which triggers a Vercel deploy. Only merges if the branch changes
+# nothing but the gallery data and review ledger, and tests pass on the merged
+# result. Otherwise it opens a pull request for manual review.
+
+on:
+  push:
+    branches: ["claude/gallery-*"]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: gallery-automerge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check that only gallery files changed
+        id: files
+        run: |
+          base=$(git merge-base origin/main HEAD)
+          changed=$(git diff --name-only "$base" HEAD)
+          echo "Changed files:"
+          echo "$changed"
+          allowed='^(public/gallery-data\.js|data/gallery-reviewed\.jsonl)$'
+          if [ -n "$changed" ] && ! echo "$changed" | grep -Evq "$allowed"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Branch changes files other than the gallery data; not auto-merging."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.files.outputs.ok == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        if: steps.files.outputs.ok == 'true'
+        run: |
+          pip install poetry
+          poetry install
+
+      - name: Merge into main, test, and push
+        id: merge
+        if: steps.files.outputs.ok == 'true'
+        run: |
+          # Author the merge commit as the branch's author, so the deploy is
+          # attributed to them rather than to github-actions[bot].
+          git config user.name "$(git log -1 --format=%an HEAD)"
+          git config user.email "$(git log -1 --format=%ae HEAD)"
+          git checkout -B main origin/main
+          git merge --no-ff --no-edit "origin/$GITHUB_REF_NAME" -m "Merge $GITHUB_REF_NAME"
+          poetry run pytest -q
+          git push origin main
+          git push origin --delete "$GITHUB_REF_NAME"
+
+      - name: Open a pull request instead
+        if: always() && (steps.files.outputs.ok != 'true' || steps.merge.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh pr view "$GITHUB_REF_NAME" --json state -q .state 2>/dev/null | grep -q OPEN; then
+            echo "A pull request is already open for $GITHUB_REF_NAME."
+            exit 0
+          fi
+          gh pr create --base main --head "$GITHUB_REF_NAME" \
+            --title "Gallery update needs review: $GITHUB_REF_NAME" \
+            --body "The gallery auto-merge didn't merge this branch: either it changes files other than \`public/gallery-data.js\` and \`data/gallery-reviewed.jsonl\`, or the merge or tests failed. See the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."

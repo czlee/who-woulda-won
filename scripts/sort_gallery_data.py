@@ -77,8 +77,10 @@ def sort_key(line: str):
     return (reverse_date, event, is_strictly, rank, other_text)
 
 
-def main():
-    text = GALLERY_DATA_PATH.read_text()
+def sort_gallery_file(path: Path = GALLERY_DATA_PATH) -> int:
+    """Sort the GALLERY_ITEMS entries of a gallery-data.js file in place.
+    Returns the number of entries sorted."""
+    text = path.read_text()
 
     lines = text.splitlines(keepends=True)
     start = next(i for i, line in enumerate(lines) if "GALLERY_ITEMS" in line) + 1
@@ -88,8 +90,13 @@ def main():
     entries.sort(key=sort_key)
 
     lines[start:end] = entries
-    GALLERY_DATA_PATH.write_text("".join(lines))
-    print(f"Sorted {len(entries)} gallery entries.")
+    path.write_text("".join(lines))
+    return len(entries)
+
+
+def main():
+    count = sort_gallery_file()
+    print(f"Sorted {count} gallery entries.")
 
 
 if __name__ == "__main__":
